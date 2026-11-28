@@ -269,6 +269,18 @@ class MpvPlayer private constructor(
             // auto-probe as a fallback so a failure here means degraded audio, not silence.
             if (com.sun.jna.Platform.isMac()) {
                 option("ao", "avfoundation,")
+
+                // The macOS slice's ffmpeg speaks TLS through the bundled GnuTLS, whose default
+                // trust file is the Linux path /etc/ssl/certs/ca-certificates.crt — nonexistent
+                // on macOS, and macOS has no GnuTLS-conventional store either. With zero trust
+                // anchors loaded, mpv's default-on tls-verify rejects EVERY certificate, so every
+                // HTTPS stream URL dies with MPV_ERROR_LOADING_FAILED and playback never starts
+                // (surfaced as the generic "Time out, check internet connection" toast) while
+                // everything the JVM itself fetches works fine. Point mpv's tls-ca-file at a CA
+                // bundle we ship (see MpvTls for the full evidence chain). Verification stays ON.
+                // Windows (schannel -> OS store) and Linux (system store) are unaffected and
+                // deliberately not touched.
+                MpvTls.bundledCaFile()?.let { caFile -> option("tls-ca-file", caFile) }
             }
 
             // VLC "--network-caching=10000" / ":network-caching=15000".
@@ -405,6 +417,20 @@ class MpvPlayer private constructor(
     @Volatile
     private var lastEmittedPlaying: Boolean? = null
 
+    /**
+     * The `MPV_ERROR_*` code carried by the last `MPV_EVENT_END_FILE` with reason `ERROR`, or null
+     * while no file ended in error (cleared on every START_FILE). The end-file event's error field
+     * is the only place libmpv reports WHY a load failed; without it every mpv-level failure looks
+     * identical in the adapter, which is how the macOS TLS failure presented as ERROR_UNKNOWN.
+     */
+    @Volatile
+    var lastEndFileErrorCode: Int? = null
+        private set
+
+    /** Human-readable name ("MPV_ERROR_LOADING_FAILED") of the last end-file error, or null. */
+    fun lastEndFileErrorName(): String? =
+        lastEndFileErrorCode?.let { lib.mpv_error_string(it) }
+
     // ================= setup =================
 
     private fun start() {
@@ -489,6 +515,7 @@ class MpvPlayer private constructor(
             MpvEventId.START_FILE -> {
                 playbackRestarted = false
                 lastEmittedPlaying = null
+                lastEndFileErrorCode = null
                 listener?.opening(this)
             }
 
@@ -496,15 +523,21 @@ class MpvPlayer private constructor(
                 playbackRestarted = false
                 lastEmittedPlaying = null
                 val dataPtr = event.data
-                val reason =
+                val endFile =
                     if (dataPtr == null) {
-                        MpvEndFileReason.QUIT
+                        null
                     } else {
-                        MpvEventEndFile(dataPtr).apply { read() }.reason
+                        MpvEventEndFile(dataPtr).apply { read() }
                     }
+                val reason = endFile?.reason ?: MpvEndFileReason.QUIT
                 when (reason) {
                     MpvEndFileReason.EOF -> listener?.finished(this)
-                    MpvEndFileReason.ERROR -> listener?.error(this)
+                    MpvEndFileReason.ERROR -> {
+                        // The struct's `error` field carries the MPV_ERROR_* code (negative).
+                        // Recorded BEFORE the listener fires so the adapter can name the failure.
+                        lastEndFileErrorCode = endFile?.error?.takeIf { it != 0 }
+                        listener?.error(this)
+                    }
                     MpvEndFileReason.STOP -> listener?.stopped(this)
                     // QUIT / REDIRECT carry no meaning for this backend.
                     else -> Unit

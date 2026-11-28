@@ -1417,12 +1417,19 @@ class MpvPlayerAdapter(
             InternalState.ERROR -> {
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
+                // currentPlayer?.lastEndFileErrorName() is set only when a handle was loaded and
+                // mpv rejected the file; a null-extraction failure leaves it null. Keep the code
+                // and name stable (UI matches on them) and enrich only the message, which goes to
+                // the log screen and Sentry.
+                val mpvDetail = currentPlayer?.lastEndFileErrorName()
                 listeners.forEach {
                     it.onPlayerError(
                         PlayerError(
                             errorCode = 403,
                             errorCodeName = "ERROR_UNKNOWN",
-                            message = "Can not extract playable URL or playback error",
+                            message =
+                                "Can not extract playable URL or playback error" +
+                                    (mpvDetail?.let { " (mpv: $it)" } ?: ""),
                         ),
                     )
                 }
@@ -1642,7 +1649,12 @@ class MpvPlayerAdapter(
                 }
 
                 override fun error(player: MpvPlayer) {
-                    Logger.e(TAG, "mpv playback error")
+                    // Name the failure while the event is fresh: the end-file error code is the
+                    // only place libmpv says WHY a load failed (e.g. MPV_ERROR_LOADING_FAILED =
+                    // mpv could not open the URL at all). Without it every mpv-level failure
+                    // reports identically and diagnosis depends on reproducing on the machine.
+                    val mpvErrorName = player.lastEndFileErrorName()
+                    Logger.e(TAG, "mpv playback error: ${mpvErrorName ?: "end-file reason ERROR with no error code"}")
                     coroutineScope.launch {
                         // Ignore errors from a player that is no longer current.
                         // This can happen when the old player fires error() after
@@ -1687,7 +1699,9 @@ class MpvPlayerAdapter(
                             PlayerError(
                                 errorCode = PlayerConstants.ERROR_CODE_TIMEOUT,
                                 errorCodeName = "MPV_ERROR",
-                                message = "Playback error",
+                                message =
+                                    "Playback error" +
+                                        (mpvErrorName?.let { " (mpv: $it)" } ?: " (mpv end-file reason ERROR)"),
                             )
                         listeners.forEach { it.onPlayerError(error) }
                         transitionToState(InternalState.ERROR)

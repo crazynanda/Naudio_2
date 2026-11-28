@@ -26,3 +26,7 @@ kotlin {
         implementation(libs.jna)
     }
 }
+
+dependencies {
+    testImplementation(libs.kotlin.test)
+}
