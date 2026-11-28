@@ -58,21 +58,43 @@ internal object MpvTls {
     }
 
     private fun extract(): String? {
-        val resource =
-            MpvTls::class.java.getResourceAsStream(RESOURCE_PATH)
-                ?: run {
-                    // The packaged app always carries the resource; a miss here means a broken
-                    // build, not a runtime condition. Log loudly but degrade to previous behavior.
-                    Logger.e(TAG, "TLS CA bundle resource missing: $RESOURCE_PATH")
-                    return null
-                }
+        // The staging file is created BEFORE the resource stream is opened, so a failure to create
+        // it can never strand an open stream (review round 2, check 7). createTempFile gives the
+        // file owner-only permissions on every platform (POSIX 600; Windows user-only ACL).
+        val staging =
+            try {
+                Files.createTempFile("naudio-tls-ca-", ".pem.part")
+            } catch (t: Throwable) {
+                Logger.e(TAG, "Cannot create staging file for the TLS CA bundle", t)
+                return null
+            }
+        // The final name is derived from the staging name (unique per attempt), and the copy lands
+        // on the staging file first and is moved atomically into place afterwards: a partial write
+        // can never exist at the path handed to mpv.
+        val final = staging.resolveSibling(staging.fileName.toString().removeSuffix(".part"))
         return try {
-            val target = Files.createTempFile("naudio-tls-ca-", ".pem")
-            resource.use { input -> Files.copy(input, target, StandardCopyOption.REPLACE_EXISTING) }
-            target.toFile().deleteOnExit()
-            Logger.d(TAG, "Extracted TLS CA bundle (${Files.size(target)} bytes) to $target")
-            target.also { extractedPath = it }.toString()
+            // The packaged app always carries the resource; a miss here means a broken build, not
+            // a runtime condition. A missing stream is turned into an exception so the catch
+            // below removes the staging file — this function has exactly one failure path.
+            val resource =
+                MpvTls::class.java.getResourceAsStream(RESOURCE_PATH)
+                    ?: throw IllegalStateException("TLS CA bundle resource missing: $RESOURCE_PATH")
+            resource.use { input -> Files.copy(input, staging, StandardCopyOption.REPLACE_EXISTING) }
+            try {
+                Files.move(staging, final, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(staging, final, StandardCopyOption.REPLACE_EXISTING)
+            }
+            final.toFile().deleteOnExit()
+            Logger.d(TAG, "Extracted TLS CA bundle (${Files.size(final)} bytes) to $final")
+            final.also { extractedPath = it }.toString()
         } catch (t: Throwable) {
+            // The stream, the copy or the move failed: nothing is registered, and no partial
+            // bundle is left behind. `deleteOnExit` was never reached, so the staging file must
+            // go now; the final path cannot exist yet (names are unique per attempt), but the
+            // defensive delete costs nothing.
+            runCatching { Files.deleteIfExists(staging) }
+            runCatching { Files.deleteIfExists(final) }
             Logger.e(TAG, "Failed to extract TLS CA bundle for mpv", t)
             null
         }
