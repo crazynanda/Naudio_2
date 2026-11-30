@@ -363,6 +363,18 @@ jobs:
             app="$(find "$workdir" -maxdepth 2 -type d -name '*.app' | head -1)"
             [[ -d "$app" ]] || { echo "::error::No .app inside $(basename "$zip")" >&2; exit 1; }
             out="dist/Naudio-${VERSION}-mac-${arch}.dmg"
+            # macOS TLS CA bundle must be inside the packaged classpath (PR #10 review, check 3):
+            # MpvTls loads it via getResourceAsStream, so if no jar in the .app carries the
+            # resource, macOS playback stays broken and the app degrades silently.
+            found_ca=0
+            for jar in $(find "$app" -name '*.jar'); do
+              if unzip -l "$jar" 2>/dev/null | grep -q 'com/simpmusic/media_jvm/mpv/tls-ca-bundle.pem'; then
+                found_ca=1
+                echo "tls-ca-bundle.pem found in $(basename "$jar") inside $(basename "$app")"
+                break
+              fi
+            done
+            [[ "$found_ca" -eq 1 ]] || { echo "::error::tls-ca-bundle.pem NOT found in any jar inside $(basename "$app") — macOS TLS fix is not packaged" >&2; exit 1; }
             scripts/wrap-mac-dmg.sh \
               "$app" \
               build/dmg/dmg-bg-1400x800.png \
@@ -381,6 +393,45 @@ jobs:
         with:
           name: desktop-mac-dmg
           path: dist/*.dmg
+
+  macos-mpv-tls-check:
+    name: macOS — exercise mpv TLS CA extraction
+    # PR #10 review requirement: a macOS CI test that exercises CA extraction and verifies the
+    # resulting file. Runs MpvTlsTest on a macOS runner, where bundledCaFile() takes the real
+    # extraction path (staging file, atomic move, content identity against the classpath resource).
+    # LIMITATION, stated plainly: this validates the JVM-side extraction only. It does NOT confirm
+    # mpv actually accepts the bundle during a TLS handshake — real playback on a physical Mac is
+    # still required for that.
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: 21
+          distribution: "microsoft"
+          cache: 'gradle'
+
+      - name: Run MpvTls tests (exercises extraction on macOS)
+        run: ./gradlew :media-jvm:test --no-configuration-cache --console=plain
+
+      - name: Confirm results
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET, glob
+          files = glob.glob('core/media/media-jvm/build/test-results/test/TEST-*.xml')
+          assert files, 'no test result XML produced'
+          for f in files:
+              r = ET.parse(f).getroot()
+              print(f, 'tests=' + r.get('tests'), 'failures=' + r.get('failures'), 'errors=' + r.get('errors'))
+              assert int(r.get('failures')) == 0 and int(r.get('errors')) == 0, f'failing tests in {f}'
+          PY
+          echo "MpvTls tests passed on macOS; extraction verified. Playback still requires a physical Mac."
 
   build-windows-exe:
     name: Build standalone Windows installer (Naudio-Setup-x64.exe)
